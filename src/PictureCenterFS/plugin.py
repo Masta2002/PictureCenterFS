@@ -10,23 +10,24 @@
 # PYTHON IMPORTS
 from configparser import ConfigParser
 from fnmatch import fnmatch
-from os import makedirs, listdir, remove, rename, symlink, unlink, readlink
-from os.path import exists, basename, dirname, isdir, isfile, join, getsize, getmtime, splitext, split, ismount, islink
+from os import listdir, makedirs, readlink, remove, rename, symlink, unlink
+from os.path import basename, dirname, exists, getmtime, getsize, isdir, isfile, islink, ismount, join, split, splitext
+from random import randint, shuffle
+from re import compile
 from shutil import rmtree
+from sys import getrecursionlimit, setrecursionlimit
+from threading import Lock, Thread
+from time import gmtime, mktime, strftime, strptime
+from xml.etree.ElementTree import parse as cet_parse
 from PIL import Image, ImageDraw
 from PIL.ExifTags import TAGS
-from random import shuffle, randint
-from re import compile
-from skin import parseColor
-from sys import getrecursionlimit, setrecursionlimit
-from time import strftime, strptime, gmtime, mktime
-from threading import Thread, Lock
-from xml.etree.ElementTree import parse as cet_parse
 
 # ENIGMA IMPORTS
-from enigma import eListboxPythonMultiContent, gFont, RT_HALIGN_LEFT, RT_VALIGN_CENTER, ePoint, eSize, ePicLoad, eTimer, getDesktop, iPlayableService, eServiceReference, gMainDC
+from enigma import RT_HALIGN_LEFT, RT_VALIGN_CENTER, eListboxPythonMultiContent, ePicLoad, ePoint, eServiceReference, eSize, eTimer, gFont, gMainDC, getDesktop, iPlayableService
+
+from skin import parseColor
 from Components.ActionMap import ActionMap, HelpableActionMap
-from Components.config import config, ConfigDirectory, ConfigSubsection, ConfigInteger, ConfigSelection, ConfigText, ConfigEnableDisable, getConfigListEntry, NoSave, ConfigSequence, ConfigNothing
+from Components.config import ConfigDirectory, ConfigEnableDisable, ConfigInteger, ConfigNothing, ConfigSelection, ConfigSequence, ConfigSubsection, ConfigText, NoSave, config, getConfigListEntry
 from Components.ConfigList import ConfigListScreen
 from Components.Console import Console
 from Components.Harddisk import harddiskmanager
@@ -34,10 +35,10 @@ from Components.Label import Label
 from Components.MenuList import MenuList
 from Components.MultiContent import MultiContentEntryText
 from Components.Pixmap import Pixmap
-from Components.Sources.List import List
-from Components.Sources.StaticText import StaticText
 from Components.ServiceEventTracker import ServiceEventTracker
 from Components.ServicePosition import ServicePositionGauge
+from Components.Sources.List import List
+from Components.Sources.StaticText import StaticText
 from Plugins.Plugin import PluginDescriptor
 from Screens.ChoiceBox import ChoiceBox
 from Screens.HelpMenu import HelpableScreen
@@ -46,11 +47,11 @@ from Screens.LocationBox import LocationBox
 from Screens.MessageBox import MessageBox
 from Screens.Screen import Screen
 from Screens.VirtualKeyBoard import VirtualKeyBoard
-from Tools.Directories import SCOPE_SYSETC, SCOPE_PLUGINS, SCOPE_CURRENT_SKIN, resolveFilename, pathExists, fileExists, removeDir, createDir
+from Tools.Directories import SCOPE_CURRENT_SKIN, SCOPE_PLUGINS, SCOPE_SYSETC, createDir, fileExists, pathExists, removeDir, resolveFilename
 from Tools.LoadPixmap import LoadPixmap
 
 # PLUGIN IMPORTS
-from . import __version__, _  # for localized messages
+from . import _, __version__  # for localized messages
 from .files import PictureCenterFS7_Filemenu, backup, save_mark
 
 MODULE_NAME = __name__.split(".")[-2]
@@ -205,17 +206,47 @@ if len(excludeconf.value.strip()):
 	exclude = excludeconf.value.split(",")
 
 
+class OsdAlpha:
+	PATH = "/proc/stb/video/alpha"
+
+	def __init__(self, screen):
+		self.original = None
+		self.disableTransparency()
+		screen.onClose.append(self.restore)
+
+	def disableTransparency(self):
+		if not osd_alpha_off.value or self.original is not None:
+			return
+		try:
+			with open(self.PATH) as fd:
+				alpha = fd.read().strip()
+		except OSError:
+			return  # Some receivers have no OSD alpha control.
+		if alpha and alpha != "255" and self.write("255"):
+			self.original = alpha
+
+	def write(self, alpha):
+		try:
+			with open(self.PATH, "w") as fd:
+				fd.write(alpha)
+		except OSError as err:
+			print(f"[{MODULE_NAME}] Unable to set OSD alpha: {err}")
+			return False
+		return True
+
+	def restore(self):
+		if self.original is not None:
+			self.write(self.original)
+
+
 class PictureCenterFS7(Screen, HelpableScreen):
 	with open(f"{SKINPATH}/{RESOLUTION}/pcfs.xml") as tmpskin:
 		skin = tmpskin.read()
 
 	def __init__(self, session):
-		self.alt_osd_alpha = None
 		self.markfile = None
-		if osd_alpha_off.value:
-			self.alt_osd_alpha = str(open("/proc/stb/video/alpha").read().strip())
-			open("/proc/stb/video/alpha", "w").write(str(255))
 		Screen.__init__(self, session)
+		self.osdAlpha = OsdAlpha(self)
 		self.skinName = "PictureCenterFS7"
 		HelpableScreen.__init__(self)
 		self["pcfsKeyActions"] = HelpableActionMap(self, "pcfsKeyActions",
@@ -371,8 +402,6 @@ class PictureCenterFS7(Screen, HelpableScreen):
 			self.exiter = 1
 			self.ThumbTimer.stop()
 			setrecursionlimit(self.limit)
-			if self.alt_osd_alpha:
-				open("/proc/stb/video/alpha", "w").write(self.alt_osd_alpha)
 			if exists("/tmp/changed2.JPG"):
 				remove("/tmp/changed2.JPG")
 			if exists("/tmp/bgr.png"):
@@ -579,9 +608,7 @@ class PictureCenterFS7(Screen, HelpableScreen):
 				self.start()
 
 	def Full_View_back(self, args=None):
-		if osd_alpha_off.value:
-			self.alt_osd_alpha = str(open("/proc/stb/video/alpha").read().strip())
-			open("/proc/stb/video/alpha", "w").write(str(255))
+		self.osdAlpha.disableTransparency()
 
 	def KeyOk(self):
 		if self["pc_list"].getCurrent()[5] == "back":
@@ -1764,18 +1791,15 @@ class Pic_Full_View3(Screen, InfoBarSeek, HelpableScreen):
 			liste = None
 			ind_wahl = None
 			slideshow = "saver"
-		self.alt_osd_alpha = None
 		self.merkpath = path
 		self.picload = ePicLoad()
-		if osd_alpha_off.value:
-			self.alt_osd_alpha = str(open("/proc/stb/video/alpha").read().strip())
-			open("/proc/stb/video/alpha", "w").write(str(255))
 		print(f"[{MODULE_NAME}] start fullsize")
 		self.session = session
 		#self.videoplay=videoplay
 		#vollbildsets=(fullbildsort.value,infoline.value,playvideo.value,std_read_sub.value)
 		self.slideshow = slideshow
 		if str(index) == "saver":
+			index = 0  # The screensaver marker is not a picture index.
 			self.art = saver_random.value.lower()
 			self.videoplay = False
 			self.txt = False
@@ -1878,6 +1902,7 @@ class Pic_Full_View3(Screen, InfoBarSeek, HelpableScreen):
 		self.size_w = self.size_w - (framesize.value * 2)
 		self.size_h = self.size_h - (framesize.value * 2)
 		Screen.__init__(self, session)
+		self.osdAlpha = OsdAlpha(self)
 		self.skinName = "Pic_Full_View3"
 		self.__event_tracker = ServiceEventTracker(screen=self, eventmap={iPlayableService.evEOF: self.next_from_mov, })  # alphatest=\"on\" #ackgroundColor=\""+ self.bgcolor +"\" transparent=\"1\"
 		HelpableScreen.__init__(self)
@@ -2855,8 +2880,6 @@ class Pic_Full_View3(Screen, InfoBarSeek, HelpableScreen):
 	def eExit(self, ref=None):
 		#gMainDC.getInstance().setResolution(self.oldsize[0],self.oldsize[1])
 		#getDesktop(0).resize(eSize(self.oldsize[0],self.oldsize[1]))
-		if self.alt_osd_alpha:
-			open("/proc/stb/video/alpha", "w").write(self.alt_osd_alpha)
 		self.close(ref)
 
 	def Exit(self):
@@ -2885,8 +2908,6 @@ class Pic_Full_View3(Screen, InfoBarSeek, HelpableScreen):
 			#if self.size_w:
 			#gMainDC.getInstance().setResolution(self.oldsize[0],self.oldsize[1])
 			#getDesktop(0).resize(eSize(self.oldsize[0],self.oldsize[1]))
-			if self.alt_osd_alpha:
-				open("/proc/stb/video/alpha", "w").write(self.alt_osd_alpha)
 			if self.picload:
 				del self.picload
 			if self.end == 1:
